@@ -115,6 +115,7 @@ function AdminMeetings(ctx) {
         <div class="tile ${unmatched.length ? 'redo' : ''}"><b>${unmatched.length}</b><span>Booked by someone not on the roster</span></div>
       </div>
       ${link ? '' : `<p class="note">${esc(lp)} has no booking link yet. Paste it under “Booking pages” so families can book from WiSH.</p>`}
+      ${weekGrid(lp, all, link, nameOf)}
       ${unmatched.length ? `<section class="card meet-card">
         <h2>Who is this? <span class="meta">These emails aren’t on the roster. Link each one to a student once; WiSH remembers it.</span></h2>
         <ul class="meet-rows">${unmatched.map(b => `<li>
@@ -139,13 +140,99 @@ function AdminMeetings(ctx) {
       </section>`;
   }
 
+  // ---------- Week grid: booked times, one week at a time ----------
+  // (Google hides a booking page's open times from scripts, so only bookings show.)
+  let weekStart = {};
+
+  const DAY = 864e5;
+  const monday = (ms) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); };
+  const addDays = (ms, n) => { const d = new Date(ms); d.setDate(d.getDate() + n); return d.getTime(); };
+  const hm = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M$/i, '');
+  const short = (name) => { const p = String(name || '').trim().split(/\s+/); return p.length > 1 ? `${p[0]} ${p[p.length - 1][0]}.` : p[0] || ''; };
+
+  function lpWeeks(lp, times) {
+    const r = (ctx.data().lpDates || {})[lp];
+    let first, last;
+    if (r && r.start && r.end) { first = monday(Date.parse(r.start + 'T12:00:00')); last = monday(Date.parse(r.end + 'T12:00:00')); }
+    if (times.length) {
+      const lo = monday(Math.min(...times)), hi = monday(Math.max(...times));
+      first = first == null ? lo : Math.min(first, lo);
+      last = last == null ? hi : Math.max(last, hi);
+    }
+    if (first == null) { first = last = monday(Date.now()); }
+    const out = [];
+    for (let w = first; w <= last && out.length < 20; w = addDays(w, 7)) out.push(w);
+    return out;
+  }
+
+  function weekGrid(lp, all, link, nameOf) {
+    const booked = all.filter(b => !b.ignored);
+    const weeks = lpWeeks(lp, booked.map(b => b.start));
+    let w = weekStart[lp];
+    if (w == null || !weeks.includes(w)) {
+      const now = monday(Date.now());
+      w = weeks.includes(now) ? now : weeks[0];
+      weekStart[lp] = w;
+    }
+    const end = addDays(w, 7);
+    const inWeek = (ms) => ms >= w && ms < end;
+    const cells = {};   // 'dayIndex|minutes' -> [{ kind, html }]
+    const rows = new Set();
+    let weekend = false;
+    const put = (ms, item) => {
+      const d = new Date(ms);
+      const di = (d.getDay() + 6) % 7;
+      if (di > 4) weekend = true;
+      const mins = d.getHours() * 60 + d.getMinutes();
+      rows.add(mins);
+      (cells[`${di}|${mins}`] = cells[`${di}|${mins}`] || []).push(item);
+    };
+    booked.filter(b => inWeek(b.start)).forEach(b => {
+      const names = b.studentIds.length ? b.studentIds.map(id => short(nameOf(id))).join(', ') : (b.who[0] ? (b.who[0].name ? short(b.who[0].name) : b.who[0].email) : 'Booked');
+      const tip = `${when(b)}: ${b.studentIds.length ? b.studentIds.map(nameOf).join(', ') : 'not on the roster'}`;
+      put(b.start, { kind: `bk${past(b) ? ' past' : ''}${b.studentIds.length ? '' : ' who'}`, attr: b.studentIds[0] ? `data-student="${esc(b.studentIds[0])}"` : '', tip, text: names });
+    });
+    const days = weekend ? 7 : 5;
+    const times = [...rows].sort((a, b) => a - b);
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const head = Array.from({ length: days }, (_, i) => {
+      const d = new Date(addDays(w, i));
+      return `<span class="mg-h ${d.getTime() === today.getTime() ? 'today' : ''}">${d.toLocaleDateString([], { weekday: 'short' })} <small>${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}</small></span>`;
+    }).join('');
+    const body = times.map(mins => {
+      const label = hm(addDays(w, 0) + mins * 60000);
+      return `<span class="mg-t">${esc(label)}</span>` + Array.from({ length: days }, (_, i) => {
+        const items = cells[`${i}|${mins}`] || [];
+        return `<span class="mg-c">${items.map(it => it.attr
+          ? `<button type="button" class="mg-slot ${it.kind}" ${it.attr} title="${esc(it.tip)}">${esc(it.text)}</button>`
+          : `<span class="mg-slot ${it.kind}" title="${esc(it.tip)}">${esc(it.text)}</span>`).join('')}</span>`;
+      }).join('');
+    }).join('');
+    const i = weeks.indexOf(w);
+    return `<section class="card meet-card meet-grid">
+      <div class="mg-top">
+        <h2>${esc(lp)} booked times <span class="meta">Week of ${esc(new Date(w).toLocaleDateString([], { month: 'short', day: 'numeric' }))}</span></h2>
+        <span class="mg-nav">
+          <button class="btn small ghost" type="button" data-week="-1" ${i <= 0 ? 'disabled' : ''} aria-label="Previous week">‹ Previous</button>
+          <button class="btn small ghost" type="button" data-week="1" ${i >= weeks.length - 1 ? 'disabled' : ''} aria-label="Next week">Next ›</button>
+        </span>
+      </div>
+      <div class="mg-legend">
+        ${link ? `<a class="btn small ghost" href="${esc(link)}" target="_blank" rel="noopener">Booking page ↗</a>` : ''}</div>
+      ${times.length ? `<div class="mg-scroll"><div class="mg" style="grid-template-columns: 64px repeat(${days}, minmax(88px, 1fr))"><span></span>${head}${body}</div></div>`
+        : '<p class="meta">Nothing booked this week.</p>'}
+    </section>`;
+  }
+
   function fillLinks() {
     const form = $('#meet-form');
     if (form.dataset.filled) return;
     form.dataset.filled = '1';
     $('#meet-all').value = res.links.ALL || '';
-    $('#meet-links').innerHTML = ctx.data().lps.map(lp => `<label class="meet-link"><span>${lp}</span>
-      <input name="${lp}" type="url" placeholder="Same as every LP" value="${esc(res.links[lp] || '')}" spellcheck="false"></label>`).join('');
+    $('#meet-all-box').open = !!res.links.ALL;
+    const now = ctx.data().currentLp;
+    $('#meet-links').innerHTML = ctx.data().lps.map(lp => `<label class="meet-link${lp === now ? ' now' : ''}"><span>${lp}${lp === now ? '<small>now</small>' : ''}</span>
+      <input name="${lp}" type="url" placeholder="${res.links.ALL ? 'Uses the page below' : 'https://calendar.app.google/…'}" value="${esc(res.links[lp] || '')}" spellcheck="false" aria-label="${lp} booking page"></label>`).join('');
     form.words.value = res.words || '';
   }
 
@@ -169,6 +256,14 @@ function AdminMeetings(ctx) {
     if (sel && sel.value) match(sel.dataset.email, sel.value);
   });
   $('#meet-body').addEventListener('click', (e) => {
+    const wk = e.target.closest('[data-week]');
+    if (wk) {
+      const lp = pageLp;
+      const weeks = lpWeeks(lp, (res.items || []).filter(b => b.lp === lp).map(b => b.start));
+      const i = weeks.indexOf(weekStart[lp]) + Number(wk.dataset.week);
+      if (weeks[i] != null) { weekStart[lp] = weeks[i]; render(); }
+      return;
+    }
     const st = e.target.closest('[data-student]');
     if (st) return ctx.openStudent(st.dataset.student);
     const ig = e.target.closest('[data-ignore]');
